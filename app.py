@@ -4,7 +4,12 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import io
+import json
 import warnings
+from pathlib import Path
+
+from privacy_eval import QuantileBinner, binned_similarity, membership_attack, random_split
+
 warnings.filterwarnings('ignore')
 
 # ── Page config ────────────────────────────────────────────────────────────────
@@ -204,36 +209,13 @@ st.markdown("""
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
-def distribution_similarity(real_df, synth_df, cols):
-    from scipy.spatial.distance import jensenshannon
-    scores = []
-    for col in cols:
-        try:
-            combined = pd.concat([real_df[col], synth_df[col]])
-            bins = np.linspace(combined.min(), combined.max(), 21)
-            r, _ = np.histogram(real_df[col], bins=bins, density=True)
-            s, _ = np.histogram(synth_df[col], bins=bins, density=True)
-            r += 1e-10; s += 1e-10
-            scores.append(1 - jensenshannon(r, s))
-        except Exception:
-            pass
-    return float(np.mean(scores)) * 100 if scores else 0.0
-
-
-def run_mia(real_df, synth_df, cols):
-    from sklearn.neighbors import NearestNeighbors
-    try:
-        r = real_df[cols].dropna().values
-        s = synth_df[cols].dropna().values
-        min_len = min(len(r), len(s))
-        r, s = r[:min_len], s[:min_len]
-        nn = NearestNeighbors(n_neighbors=1).fit(s)
-        distances, _ = nn.kneighbors(r)
-        distances = distances.flatten()
-        threshold = np.percentile(distances, 5)
-        return (distances < threshold).sum() / len(r) * 100, distances, threshold
-    except Exception:
-        return 0.0, np.array([]), 0.0
+def load_research_results():
+    """Mean quality and attack AUC per epsilon, from 10_holdout_mia.py."""
+    path = Path(__file__).resolve().parent / "Dissertation/results/holdout_mia_runs.json"
+    runs = pd.DataFrame(json.loads(path.read_text()))
+    runs = runs[runs["generator"].str.startswith("MWEM")].copy()
+    runs["epsilon"] = runs["generator"].str.extract(r"=([\d.]+)")[0].astype(float)
+    return runs.groupby("epsilon")[["quality", "auc"]].mean().reset_index()
 
 
 def make_dark_fig(figsize=(10, 4)):
@@ -280,7 +262,7 @@ with st.sidebar:
 - **Medium ε (1.0–2.0)** → Balanced trade-off
 - **High ε (5.0+)** → Higher quality, weaker privacy
 
-The research behind this tool found that **ε = 1.0** eliminates all measurable privacy leakage while maintaining high data quality.
+In our tests on card-fraud data, quality rose with ε. A simple distance-based attack did not separate training records from unseen ones for any generator, with or without differential privacy. That is not proof that stronger attacks would fail.
     """)
 
     st.markdown("---")
@@ -300,8 +282,8 @@ st.markdown("""
         SynthGuard <span class="hero-accent">—</span> Privacy-Preserving Synthetic Data
     </div>
     <div class="hero-sub">
-        Generate realistic synthetic financial data with measurable privacy guarantees.
-        Upload a dataset, choose your privacy budget, and download a safe synthetic version.
+        Generate synthetic financial data with differential privacy, then test its quality
+        and how well an attacker can spot the training records.
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -313,9 +295,9 @@ st.markdown('<div class="section-title">Upload your financial dataset</div>', un
 
 st.markdown("""
 <div class="info-box">
-Upload a CSV file containing tabular financial data. The tool will generate a synthetic version 
-that preserves statistical patterns without exposing any real records. Your data is processed 
-locally and never stored.
+Upload a CSV file containing tabular financial data. On the hosted version, your file is sent to the 
+server that runs this app. Do not upload confidential or personal data there; run the app on your own 
+machine instead.
 </div>
 """, unsafe_allow_html=True)
 
@@ -327,9 +309,9 @@ uploaded_file = st.file_uploader(
 
 # Demo mode with built-in sample
 use_demo = st.checkbox(
-    "Use the Credit Card Fraud Detection dataset (demo mode)",
+    "Use simulated demo data",
     value=uploaded_file is None,
-    help="Uses a pre-loaded sample of the Kaggle credit card fraud dataset"
+    help="Random numbers with the same column names as the Kaggle card-fraud dataset"
 )
 
 if uploaded_file is not None:
@@ -340,7 +322,7 @@ if uploaded_file is not None:
     </div>
     """, unsafe_allow_html=True)
 elif use_demo:
-    # Generate a realistic demo dataset matching credit card fraud structure
+    # Random data with the same columns as the card-fraud dataset
     np.random.seed(42)
     n = 1000
     fraud_n = 17
@@ -366,7 +348,7 @@ elif use_demo:
 
     st.markdown(f"""
     <div class="info-box">
-    ℹ Demo mode — using a simulated Credit Card Fraud dataset 
+    ℹ Demo mode — random data with the card-fraud column names 
     (<strong>{len(real_df):,} rows</strong>, <strong>{len(real_df.columns)} columns</strong>, 
     {fraud_n} fraud cases / {legit_n} legitimate transactions).
     </div>
@@ -404,7 +386,7 @@ with col_cfg1:
     privacy_labels = {
         0.1: ("Strong privacy", "#4CAF82", "Very high privacy protection. Some loss in data quality."),
         0.5: ("Good privacy", "#7DC4A0", "Good privacy with reasonable quality. Suitable for sensitive data."),
-        1.0: ("Balanced", "#4E9BCD", "Research-recommended setting. Eliminates measurable privacy leakage."),
+        1.0: ("Balanced", "#4E9BCD", "A middle setting between privacy and quality."),
         2.0: ("Moderate privacy", "#E8A83A", "Higher quality with moderate privacy. Suitable for lower-risk data."),
         5.0: ("Light privacy", "#E05C5C", "Highest quality. Privacy protection is reduced."),
     }
@@ -446,28 +428,20 @@ if st.button("🔐 Generate synthetic data", type="primary"):
     # Prepare data for DP synthesis
     numeric_cols = real_df.select_dtypes(include=[np.number]).columns.tolist()
 
-    # Select up to 8 most informative columns
-    selected = numeric_cols[:min(7, len(numeric_cols))]
+    # Up to seven numeric columns, plus the label if there is one
     label_col = 'Class' if 'Class' in real_df.columns else None
-    if label_col:
-        selected_cols = selected + [label_col]
-    else:
-        selected_cols = selected
+    selected = [c for c in numeric_cols if c != label_col][:7]
+    selected_cols = selected + ([label_col] if label_col else [])
+    clean = real_df[selected_cols].dropna()
 
-    real_reduced = real_df[selected_cols].copy()
+    if not selected or len(clean) < 100:
+        st.error("This tool needs at least one numeric column and 100 complete rows.")
+        st.stop()
 
-    # Bin continuous columns
-    for col in selected:
-        try:
-            real_reduced[col] = pd.qcut(
-                real_reduced[col], q=10,
-                labels=False, duplicates='drop'
-            ).astype(int)
-        except Exception:
-            real_reduced[col] = pd.cut(
-                real_reduced[col], bins=10,
-                labels=False
-            ).fillna(0).astype(int)
+    # Train on 60%. Use 20% to set bin edges and 20% as records the generator never sees.
+    members, reference, unseen = random_split(clean, (0.6, 0.2, 0.2))
+    binner = QuantileBinner(bins=10).fit(reference, selected)
+    members, reference, unseen = (binner.transform(d) for d in (members, reference, unseen))
 
     with st.spinner(f"Training DP synthesizer with ε={epsilon}... this takes 30–90 seconds"):
         try:
@@ -476,12 +450,14 @@ if st.button("🔐 Generate synthetic data", type="primary"):
             dp_synth = Synthesizer.create(
                 'mwem', epsilon=epsilon, split_factor=4
             )
-            dp_synth.fit(real_reduced, preprocessor_eps=min(0.4, epsilon * 0.3))
-            synth_df = dp_synth.sample(num_rows)
+            dp_synth.fit(members, categorical_columns=selected_cols, preprocessor_eps=0.0)
+            synth_df = pd.DataFrame(dp_synth.sample(num_rows), columns=selected_cols)
+            synth_df[selected] = synth_df[selected].astype(int)
 
             st.session_state['synth_df']     = synth_df
-            st.session_state['real_reduced'] = real_reduced
-            st.session_state['real_df']      = real_df
+            st.session_state['members']      = members
+            st.session_state['reference']    = reference
+            st.session_state['unseen']       = unseen
             st.session_state['selected']     = selected
             st.session_state['epsilon']      = epsilon
             st.session_state['generated']    = True
@@ -506,27 +482,22 @@ if st.session_state.get('generated'):
     st.markdown('<div class="section-title">Quality and privacy evaluation</div>', unsafe_allow_html=True)
 
     synth_df     = st.session_state['synth_df']
-    real_reduced = st.session_state['real_reduced']
+    members      = st.session_state['members']
+    reference    = st.session_state['reference']
+    unseen       = st.session_state['unseen']
     selected     = st.session_state['selected']
     eps          = st.session_state['epsilon']
 
     # Compute metrics
-    quality = distribution_similarity(real_reduced, synth_df, selected)
-    mia_rate, distances, threshold = run_mia(real_reduced, synth_df, selected)
+    quality = binned_similarity(members, synth_df, selected) * 100
+    attack = membership_attack(members, unseen, synth_df, reference, selected)
+    auc, lo, hi = attack["auc"], attack["ci_low"], attack["ci_high"]
 
-    # Privacy interpretation
-    if mia_rate == 0.0:
-        priv_label = "No leakage detected"
-        priv_colour = "good"
-        priv_icon = "🛡"
-    elif mia_rate < 3.0:
-        priv_label = "Low leakage"
-        priv_colour = "warn"
-        priv_icon = "⚠"
+    # An interval that includes 0.5 means the attacker did no better than guessing
+    if lo > 0.5:
+        priv_label, priv_colour, priv_icon = "Attack beats guessing", "bad", "🔓"
     else:
-        priv_label = "Measurable leakage"
-        priv_colour = "bad"
-        priv_icon = "🔓"
+        priv_label, priv_colour, priv_icon = "No leakage detected by this attack", "good", "🛡"
 
     # Quality interpretation
     if quality >= 90:
@@ -554,9 +525,9 @@ if st.session_state.get('generated'):
     with m2:
         st.markdown(f"""
         <div class="metric-card">
-            <div class="metric-label">Privacy risk (MIA rate)</div>
-            <div class="metric-value metric-value-{priv_colour}">{mia_rate:.2f}%</div>
-            <div style="font-size:0.8rem; color:#7B8DB0; margin-top:0.3rem;">{priv_icon} {priv_label}</div>
+            <div class="metric-label">Membership attack AUC</div>
+            <div class="metric-value metric-value-{priv_colour}">{auc:.3f}</div>
+            <div style="font-size:0.8rem; color:#7B8DB0; margin-top:0.3rem;">{priv_icon} {priv_label} (95% CI {lo:.3f} to {hi:.3f}; 0.5 = guessing)</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -573,26 +544,25 @@ if st.session_state.get('generated'):
     chart_col1, chart_col2 = st.columns(2)
 
     with chart_col1:
-        st.markdown("**MIA distance distribution**")
-        if len(distances) > 0:
-            fig, ax = make_dark_fig((6, 3.5))
-            ax.hist(distances, bins=40, color='#4E9BCD', alpha=0.8, edgecolor='none')
-            ax.axvline(threshold, color='#E05C5C', linestyle='--',
-                       linewidth=1.5, label=f'Risk threshold ({threshold:.2f})')
-            ax.set_xlabel('Distance to nearest synthetic record')
-            ax.set_ylabel('Frequency')
-            ax.set_title('Membership Inference Attack', color='#FFFFFF', fontsize=11)
-            ax.legend(framealpha=0, labelcolor='#7B8DB0', fontsize=8)
-            plt.tight_layout()
-            st.pyplot(fig, use_container_width=True)
-            plt.close(fig)
+        st.markdown("**Distance to the nearest synthetic record**")
+        fig, ax = make_dark_fig((6, 3.5))
+        bins = np.linspace(0, max(attack["d_members"].max(), attack["d_non_members"].max(), 1e-9), 30)
+        ax.hist(attack["d_members"], bins=bins, density=True, alpha=0.6, color='#4E9BCD', label='Used in training')
+        ax.hist(attack["d_non_members"], bins=bins, density=True, alpha=0.6, color='#E8A83A', label='Never seen')
+        ax.set_xlabel('Distance to nearest synthetic record')
+        ax.set_ylabel('Density')
+        ax.set_title('Overlap means the attacker cannot tell them apart', color='#FFFFFF', fontsize=11)
+        ax.legend(framealpha=0, labelcolor='#7B8DB0', fontsize=8)
+        plt.tight_layout()
+        st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
 
     with chart_col2:
         st.markdown("**Synthetic vs real column distributions**")
         plot_col = selected[0] if selected else None
         if plot_col:
             fig, ax = make_dark_fig((6, 3.5))
-            ax.hist(real_reduced[plot_col], bins=15, alpha=0.6,
+            ax.hist(members[plot_col], bins=15, alpha=0.6,
                     color='#4E9BCD', label='Real', edgecolor='none')
             ax.hist(synth_df[plot_col], bins=15, alpha=0.6,
                     color='#4CAF82', label='Synthetic', edgecolor='none')
@@ -607,11 +577,12 @@ if st.session_state.get('generated'):
 
     # Epsilon sweep reference chart
     st.markdown("---")
-    st.markdown("**Privacy-utility trade-off reference** — from research experiments")
+    st.markdown("**Reference results on card-fraud data** — mean of three seeds")
 
-    eps_vals  = [0.1, 0.5, 1.0, 2.0, 5.0]
-    q_vals    = [64.05, 89.90, 96.05, 97.69, 98.56]
-    mia_vals  = [1.40, 1.89, 0.00, 0.00, 0.00]
+    ref_results = load_research_results()
+    eps_vals = ref_results["epsilon"]
+    q_vals   = ref_results["quality"] * 100
+    auc_vals = ref_results["auc"]
 
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.5), facecolor='#1A1F2E')
     for ax in axes:
@@ -633,13 +604,15 @@ if st.session_state.get('generated'):
     axes[0].grid(True, alpha=0.15, color='#2A3050')
     axes[0].legend(framealpha=0, labelcolor='#7B8DB0', fontsize=8)
 
-    axes[1].plot(eps_vals, mia_vals, color='#E05C5C', marker='o',
+    axes[1].plot(eps_vals, auc_vals, color='#E05C5C', marker='o',
                  linewidth=2, markersize=6)
     axes[1].axvline(eps, color='#4CAF82', linestyle='--',
                     linewidth=1.2, label=f'Your ε={eps}')
-    axes[1].set_title('Privacy risk vs ε', color='#FFFFFF', fontsize=10)
+    axes[1].axhline(0.5, color='#7B8DB0', linestyle=':', linewidth=1, label='Guessing')
+    axes[1].set_ylim(0.4, 1.0)
+    axes[1].set_title('Attack AUC vs ε', color='#FFFFFF', fontsize=10)
     axes[1].set_xlabel('Epsilon (ε)')
-    axes[1].set_ylabel('MIA success rate (%)')
+    axes[1].set_ylabel('Attack AUC')
     axes[1].set_xscale('log')
     axes[1].grid(True, alpha=0.15, color='#2A3050')
     axes[1].legend(framealpha=0, labelcolor='#7B8DB0', fontsize=8)
@@ -682,23 +655,25 @@ Method: MWEM Differential Privacy Synthesizer
 Settings
 --------
 Privacy budget (epsilon): {eps}
-Rows generated: {num_rows}
-Columns used: {len(selected)}
+Rows generated: {len(synth_df)}
+Columns used: {len(synth_df.columns)}
 
 Results
 -------
 Data quality score:       {quality:.2f}%
-MIA success rate:         {mia_rate:.2f}%
+Membership attack AUC:    {auc:.3f} (95% CI {lo:.3f} to {hi:.3f})
 Privacy assessment:       {priv_label}
 
 Interpretation
 --------------
-A quality score above 80% indicates the synthetic data preserves
-the statistical structure of the original dataset well.
+Quality compares each column on its own. It does not check whether
+relationships between columns were preserved.
 
-An MIA success rate of 0.00% means no measurable privacy leakage
-was detected — an attacker cannot identify real records from the
-synthetic data using distance-based inference methods.
+An attack AUC of 0.5 means a distance-based attacker did no better than
+guessing. It does not prove that stronger attacks would fail.
+
+The epsilon budget covers the records used for training. Bin edges were
+taken from a separate 20% of the data, which epsilon does not cover.
 
 Reference: Stadler et al. (2022), Dwork et al. (2006)
 """
@@ -711,9 +686,8 @@ Reference: Stadler et al. (2022), Dwork et al. (2006)
 
     st.markdown("""
     <div class="warn-box">
-    ⚠ The synthetic data contains no real records from your original dataset. 
-    It is safe to share for research and development purposes. Always verify 
-    suitability for your specific use case before using in production.
+    ⚠ Generated rows are binned values, not original units. A good score here is not permission to share the 
+    data: review it against your own privacy requirements first.
     </div>
     """, unsafe_allow_html=True)
 
@@ -721,7 +695,7 @@ Reference: Stadler et al. (2022), Dwork et al. (2006)
 st.markdown("""
 <div class="footer-note">
     SynthGuard · Privacy-Preserving Synthetic Financial Data · 
-    MSc Data Science, University of Liverpool · 2025 · 
+    MSc Data Science, University of Liverpool · 2026 · 
     Built on MWEM differential privacy (Hardt et al. 2010) and 
     membership inference evaluation (Stadler et al. 2022)
 </div>

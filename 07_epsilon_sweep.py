@@ -1,3 +1,7 @@
+# NOTE: the membership attack in this script is not valid. Its threshold is the 5th percentile of the distances it
+# tests, so it flags about 5% of records by construction. Kept as a record of the first experiment.
+# Use 10_holdout_mia.py for privacy results.
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -6,7 +10,7 @@ from sklearn.neighbors import NearestNeighbors
 from scipy.spatial.distance import jensenshannon
 from snsynth import Synthesizer
 
-BASE = "/Users/adeshr/Desktop/addessshhhh/Projects/Adesh Desertation Project/Desertation"
+BASE = str(Path(__file__).resolve().parent / "Dissertation")
 os.makedirs(f"{BASE}/results", exist_ok=True)
 
 # ── Load and prepare data ──────────────────────────────────

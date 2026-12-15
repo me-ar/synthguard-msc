@@ -1,9 +1,10 @@
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import os
 from snsynth import Synthesizer
 
-BASE = "/Users/adeshr/Desktop/addessshhhh/Projects/Adesh Desertation Project/Desertation"
+BASE = str(Path(__file__).resolve().parent / "Dissertation")
 os.makedirs(f"{BASE}/results", exist_ok=True)
 
 real = pd.read_csv(f"{BASE}/data/creditcard_sample.csv")
