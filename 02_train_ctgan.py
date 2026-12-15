@@ -1,9 +1,10 @@
+from pathlib import Path
 import pandas as pd
 import os
 from sdv.single_table import CTGANSynthesizer
 from sdv.metadata import SingleTableMetadata
 
-BASE = "/Users/adeshr/Desktop/addessshhhh/Projects/Adesh Desertation Project/Desertation"
+BASE = str(Path(__file__).resolve().parent / "Dissertation")
 os.makedirs(f"{BASE}/models", exist_ok=True)
 os.makedirs(f"{BASE}/results", exist_ok=True)
 

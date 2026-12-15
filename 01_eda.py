@@ -1,8 +1,9 @@
+from pathlib import Path
 import pandas as pd
 import matplotlib.pyplot as plt
 import os
 
-BASE = "/Users/adeshr/Desktop/addessshhhh/Projects/Adesh Desertation Project/Desertation"
+BASE = str(Path(__file__).resolve().parent / "Dissertation")
 os.makedirs(f"{BASE}/results", exist_ok=True)
 
 df = pd.read_csv(f"{BASE}/data/creditcard.csv")
